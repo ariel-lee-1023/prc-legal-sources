@@ -50,6 +50,10 @@ incoming/
 
 You can also trigger it manually: **Actions → Convert incoming legal PDFs → Run workflow**.
 
+### Handling duplicate files and conflicts
+
+The importer checks the exact output bytes before removing an input. An identical result is a duplicate. A different file at the same path, an unreadable file or failed verification leaves the input in place and causes a nonzero exit. Entries with fewer than 30 Chinese characters also remain pending for extraction review. Review the files in `incoming/`, rename distinct editions or resolve the conflict, then rerun the workflow. A failed batch does not reach the automatic commit step.
+
 ## Conversion pipeline
 
 | Stage | Engine | Handles |

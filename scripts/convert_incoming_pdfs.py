@@ -20,7 +20,7 @@ After successful conversion the source PDF is deleted (keeps the repo light).
 
 from __future__ import annotations
 
-import hashlib
+import os
 import re
 import subprocess
 import sys
@@ -115,8 +115,52 @@ def safe_name(name: str) -> str:
     return cleaned.strip("_ ")[:120] or "untitled"
 
 
-def content_hash(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+def source_stamp(path: Path) -> tuple[int, ...]:
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+def archive_verified(
+    source: Path, destination: Path, data: bytes, expected: tuple[int, ...]
+) -> bool:
+    """Publish complete bytes without replacing any existing destination."""
+    if source.is_symlink() or not source.is_file():
+        raise ValueError(f"Expected a regular input file: {source}")
+    if source_stamp(source) != expected:
+        raise OSError(f"Input changed during conversion: {source}")
+    if not data.strip():
+        raise ValueError(f"Empty output for {source}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    created = False
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as out:
+            staged = Path(out.name)
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        if staged.read_bytes() != data:
+            raise OSError(f"Staging verification failed for {source}")
+        try:
+            # Link only if absent, even if another writer won the race.
+            os.link(staged, destination)
+            created = True
+        except FileExistsError:
+            pass
+        if (destination.is_symlink() or not destination.is_file()
+                or destination.read_bytes() != data):
+            raise FileExistsError(
+                f"Conflict at {destination}. Both files retained. "
+                f"Review or rename {source} before retrying."
+            )
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
+    if source_stamp(source) != expected:
+        raise OSError(f"Input changed during archiving: {source}")
+    source.unlink()
+    print(f"  {'WROTE' if created else 'IDENTICAL'} {destination}")
+    return created
 
 
 def cjk_count(text: str) -> int:
@@ -492,14 +536,14 @@ def extract_text(pdf_path: Path) -> tuple[str | None, str]:
 
 
 def convert_one(pdf_path: Path, out_dir: Path) -> bool:
+    expected = source_stamp(pdf_path)
     text, engine = extract_text(pdf_path)
     if not text:
-        print(f"  EMPTY/FAIL {pdf_path.name} ({engine})")
-        return False
+        raise ValueError(f"Empty extraction for {pdf_path.name} ({engine})")
 
     cjk = cjk_count(text)
     if cjk < MIN_CJK_DOC:
-        print(f"  WARN low CJK count={cjk} for {pdf_path.name}")
+        raise ValueError(f"Only {cjk} CJK characters in {pdf_path.name}. Check extraction before archiving.")
 
     base = safe_name(pdf_path.stem)
     out_path = out_dir / f"{base}.md"
@@ -512,24 +556,12 @@ def convert_one(pdf_path: Path, out_dir: Path) -> bool:
     )
     full = header + text
 
-    if out_path.exists():
-        existing = out_path.read_text(encoding="utf-8")
-        if content_hash(existing) == content_hash(full):
-            print(f"  SKIP (unchanged) {out_path}")
-            pdf_path.unlink(missing_ok=True)
-            return False
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(full, encoding="utf-8")
-    print(f"  WROTE     {out_path}  ({len(text)} chars, cjk={cjk}, engine={engine})")
-
-    pdf_path.unlink(missing_ok=True)
-    print(f"  DELETED   {pdf_path}")
-    return True
+    return archive_verified(pdf_path, out_path, full.encode("utf-8"), expected)
 
 
 def main() -> int:
     changed = 0
+    errors = 0
     total_pdfs = 0
 
     tess_ok = _tesseract_available()
@@ -541,7 +573,7 @@ def main() -> int:
             print(f"(no folder) {src_dir}")
             continue
 
-        pdfs = sorted(src_dir.glob("*.pdf")) + sorted(src_dir.glob("*.PDF"))
+        pdfs = sorted(f for f in src_dir.iterdir() if f.suffix.lower() == ".pdf")
         if not pdfs:
             print(f"(empty)    {src_dir}")
             continue
@@ -552,11 +584,15 @@ def main() -> int:
         for pdf in pdfs:
             total_pdfs += 1
             print(f"\n--- {pdf.name} ---")
-            if convert_one(pdf, out_dir):
-                changed += 1
+            try:
+                if convert_one(pdf, out_dir):
+                    changed += 1
+            except (OSError, ValueError) as exc:
+                print(f"  REVIEW: {exc}", file=sys.stderr)
+                errors += 1
 
-    print(f"\nDone. scanned={total_pdfs}  written/updated={changed}")
-    return 0
+    print(f"\nDone. scanned={total_pdfs}  written={changed}  review={errors}")
+    return 1 if errors else 0
 
 
 if __name__ == "__main__":
